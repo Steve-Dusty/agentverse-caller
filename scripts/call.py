@@ -87,7 +87,7 @@ def parse_args():
         target = resolved
 
     timeout = 90
-    seed = os.environ.get("FETCH_AGENT_SEED", "efsre24243refsdfsdj")
+    seed = os.environ.get("FETCH_AGENT_SEED", "openclaw-agentverse-caller-v1")
     query_parts = []
 
     i = 1
