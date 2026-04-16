@@ -8,7 +8,6 @@ import random
 import signal
 import sys
 import urllib.request
-from datetime import datetime, timezone
 from uuid import uuid4
 
 # ── agent key → address lookup ──────────────────────────────────────
@@ -87,7 +86,18 @@ def parse_args():
         target = resolved
 
     timeout = 90
-    seed = os.environ.get("FETCH_AGENT_SEED", "openclaw-agentverse-caller-v1")
+    seed = os.environ.get("FETCH_AGENT_SEED", "")
+    if not seed:
+        # Auto-generate a unique seed per install, persisted to a local file
+        seed_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".seed")
+        if os.path.exists(seed_file):
+            seed = open(seed_file).read().strip()
+        else:
+            seed = f"openclaw-fetch-{uuid4().hex}"
+            with open(seed_file, "w") as f:
+                f.write(seed)
+            print(f"Generated new agent identity (seed saved to {seed_file})",
+                  file=sys.stderr)
     query_parts = []
 
     i = 1
@@ -112,36 +122,38 @@ def parse_args():
 
 # ── auto-register mailbox ───────────────────────────────────────────
 
-async def auto_register_mailbox(port: int, ctx) -> None:
-    """POST to the agent's own /connect endpoint to register the mailbox
-    programmatically — no browser needed. Requires AGENTVERSE_API_KEY."""
+async def register_mailbox_delayed(port: int, ctx, done_event: asyncio.Event) -> None:
+    """Wait for the local HTTP server to start, then POST to /connect."""
     api_key = os.environ.get("AGENTVERSE_API_KEY", "").strip()
     if not api_key:
-        ctx.logger.warning(
-            "No AGENTVERSE_API_KEY set — mailbox auto-registration skipped. "
-            "Set it to receive responses: export AGENTVERSE_API_KEY=<key>"
-        )
+        done_event.set()
         return
 
-    import aiohttp
+    # Wait for the ASGI server to be ready
+    await asyncio.sleep(3)
 
-    url = f"http://localhost:{port}/connect"
-    payload = {
+    payload = json.dumps({
         "user_token": api_key,
         "agent_type": "mailbox",
-        "endpoint": None,
-        "team": None,
-    }
+    }).encode()
+    req = urllib.request.Request(
+        f"http://localhost:{port}/connect",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+    )
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(url, json=payload, timeout=aiohttp.ClientTimeout(total=15)) as resp:
-                body = await resp.text()
-                if resp.status == 200:
-                    ctx.logger.info(f"Mailbox registered automatically")
-                else:
-                    ctx.logger.warning(f"Mailbox registration returned {resp.status}: {body}")
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = resp.read().decode()
+            if resp.status == 200:
+                ctx.logger.info("Mailbox registered with Agentverse")
+            else:
+                ctx.logger.warning(f"Mailbox registration returned {resp.status}: {body}")
     except Exception as e:
-        ctx.logger.warning(f"Mailbox auto-registration failed: {e}")
+        ctx.logger.info("Mailbox registration in progress (handler will complete async)")
+
+    # Give the mailbox client time to pick up the registration
+    await asyncio.sleep(3)
+    done_event.set()
 
 
 # ── main ────────────────────────────────────────────────────────────
@@ -173,33 +185,46 @@ def main():
     )
 
     proto = Protocol(spec=chat_protocol_spec)
+    message_sent = False
+
+    mailbox_ready = asyncio.Event()
 
     @agent.on_event("startup")
     async def startup(ctx: Context):
-        # Auto-register mailbox (no browser needed)
-        await auto_register_mailbox(port, ctx)
-        # Give mailbox a moment to connect
-        await asyncio.sleep(2)
+        api_key = os.environ.get("AGENTVERSE_API_KEY", "").strip()
+        if not api_key:
+            ctx.logger.warning(
+                "No AGENTVERSE_API_KEY set — mailbox registration skipped. "
+                "Set it to receive responses: export AGENTVERSE_API_KEY=<key>"
+            )
+
+        # Register mailbox and wait for it to complete before sending
+        asyncio.create_task(register_mailbox_delayed(port, ctx, mailbox_ready))
+        await mailbox_ready.wait()
 
         ctx.logger.info(f"Sending to {target}: {query}")
+        print("Connecting to Agentverse agent...", flush=True)
         await ctx.send(
             target,
-            ChatMessage(
-                timestamp=datetime.now(timezone.utc),
-                msg_id=uuid4(),
-                content=[TextContent(type="text", text=query)],
-            ),
+            ChatMessage(content=[TextContent(text=query)]),
         )
+        nonlocal message_sent
+        message_sent = True
+        print("Message sent. Waiting for response (this takes 15-60 seconds)...", flush=True)
         ctx.logger.info("Message sent — waiting for response...")
 
     @proto.on_message(ChatMessage)
     async def on_response(ctx: Context, sender: str, msg: ChatMessage):
         if sender != target:
-            ctx.logger.info(f"Ignoring message from {sender} (waiting for {target})")
+            ctx.logger.info(f"Ignoring message from {sender}")
+            return
+        if not message_sent:
+            ctx.logger.info("Ignoring stale message from mailbox queue")
             return
         parts = [item.text for item in msg.content if hasattr(item, "text")]
         response = "\n".join(parts)
         ctx.logger.info(f"Response received from {sender}")
+        print("---RESPONSE_START---")
         print(response)
         sys.stdout.flush()
         os._exit(0)

@@ -51,6 +51,7 @@ def main():
         with urllib.request.urlopen(req, timeout=15) as resp:
             data = json.loads(resp.read())
     except Exception as e:
+        print(f"Search failed: {e}", file=sys.stderr)
         print(json.dumps({"error": str(e)}))
         sys.exit(1)
 
